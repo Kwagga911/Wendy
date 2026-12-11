@@ -5,7 +5,46 @@ app = Flask(__name__)
 FILE = "reminders.json"
 BRIEF_FILE = "last_briefing.json"
 
+# --- JSONBin Cloud Storage (for Render) ---
+JSONBIN_BIN_ID = os.environ.get("JSONBIN_BIN_ID", "")
+JSONBIN_API_KEY = os.environ.get("JSONBIN_API_KEY", "")
+
+def cloud_get():
+    if not JSONBIN_BIN_ID or not JSONBIN_API_KEY:
+        return None
+    try:
+        req = urllib.request.Request(f"https://api.jsonbin.io/v3/b/{JSONBIN_BIN_ID}/latest", headers={"X-Master-Key": JSONBIN_API_KEY})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            j = json.load(resp)
+            return j.get("record", {})
+    except Exception as e:
+        print("Cloud load failed:", e)
+        return None
+
+def cloud_save(data_dict):
+    if not JSONBIN_BIN_ID or not JSONBIN_API_KEY:
+        return False
+    try:
+        payload = json.dumps(data_dict).encode()
+        req = urllib.request.Request(f"https://api.jsonbin.io/v3/b/{JSONBIN_BIN_ID}", data=payload, method="PUT", headers={"Content-Type": "application/json", "X-Master-Key": JSONBIN_API_KEY})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return True
+    except Exception as e:
+        print("Cloud save failed:", e)
+        return False
+
 def load_reminders():
+    # Try cloud first
+    cloud = cloud_get()
+    if cloud is not None and "reminders" in cloud:
+        data = cloud["reminders"]
+        for r in data:
+            if r.get('time'):
+                try:
+                    r['time'] = datetime.datetime.fromisoformat(r['time'])
+                except:
+                    r['time'] = None
+        return data
     if os.path.exists(FILE):
         try:
             with open(FILE) as f:
@@ -22,6 +61,18 @@ def save_reminders():
     data = []
     for r in reminders:
         data.append({'text': r['text'], 'time': r['time'].isoformat() if r.get('time') else None, 'notified': r.get('notified', False)})
+    # Save to cloud + local
+    cloud = cloud_get() or {}
+    cloud["reminders"] = data
+    # Keep briefing date if it exists in cloud
+    if "last_briefing_date" not in cloud:
+        if os.path.exists(BRIEF_FILE):
+            try:
+                with open(BRIEF_FILE) as f:
+                    cloud["last_briefing_date"] = json.load(f).get('date')
+            except:
+                pass
+    cloud_save(cloud)
     with open(FILE, 'w') as f:
         json.dump(data, f)
 
@@ -91,10 +142,14 @@ def get_briefing():
 
 def should_auto_brief():
     now = datetime.datetime.now()
-    # Only between 07:30 and 07:35, once per day
     if not (now.hour == 7 and 30 <= now.minute < 35):
         return False
     today_str = now.strftime("%Y-%m-%d")
+    # Check cloud first
+    cloud = cloud_get()
+    if cloud is not None and cloud.get("last_briefing_date") == today_str:
+        return False
+    # Check local file
     if os.path.exists(BRIEF_FILE):
         try:
             with open(BRIEF_FILE) as f:
@@ -102,6 +157,16 @@ def should_auto_brief():
                     return False
         except:
             pass
+    # Save to cloud + local
+    cloud = cloud or {}
+    cloud["last_briefing_date"] = today_str
+    if "reminders" not in cloud:
+        # keep reminders in cloud too
+        data = []
+        for r in reminders:
+            data.append({'text': r['text'], 'time': r['time'].isoformat() if r.get('time') else None, 'notified': r.get('notified', False)})
+        cloud["reminders"] = data
+    cloud_save(cloud)
     with open(BRIEF_FILE, 'w') as f:
         json.dump({'date': today_str}, f)
     return True
@@ -150,7 +215,6 @@ function loadVoices(){
     o.value=i; o.text=v.name + ' (' + v.lang + ')';
     sel.appendChild(o);
   });
-  // PRIORITY: British Female
   let idx = voices.findIndex(v=> v.lang==='en-GB' && (v.name.toLowerCase().includes('female') || v.name.includes('Google UK English Female') || v.name.includes('Moira') || v.name.includes('Serena') || v.name.includes('Kate') || v.name.includes('Samantha')));
   if(idx<0) idx = voices.findIndex(v=> v.lang==='en-GB' && v.name.toLowerCase().includes('female'));
   if(idx<0) idx = voices.findIndex(v=> v.lang==='en-GB');
@@ -248,6 +312,5 @@ def check():
     return jsonify({'due':due, 'auto_briefing': auto})
 
 if __name__ == '__main__':
-    import os
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port)
