@@ -5,16 +5,22 @@ import urllib.request
 import urllib.parse
 import random
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
+SA_TIME = ZoneInfo("Africa/Johannesburg")
 
 BIN_ID = os.environ.get("JSONBIN_BIN_ID", "")
 API_KEY = os.environ.get("JSONBIN_API_KEY", "")
 BASE_URL = f"https://api.jsonbin.io/v3/b/{BIN_ID}" if BIN_ID else ""
 
+def now_sa():
+    return datetime.now(SA_TIME)
+
 def cloud_load():
     if not BIN_ID or not API_KEY:
+        print("WARNING: JSONBIN NOT CONFIGURED - reminders will NOT persist!", flush=True)
         return {"reminders": [], "last_briefing_date": ""}
     try:
         req = urllib.request.Request(BASE_URL + "/latest", headers={"X-Master-Key": API_KEY})
@@ -30,6 +36,7 @@ def cloud_load():
 
 def cloud_save(data):
     if not BIN_ID or not API_KEY:
+        print("WARNING: Cannot save - JSONBIN NOT CONFIGURED", flush=True)
         return False
     try:
         payload = json.dumps(data).encode()
@@ -38,6 +45,7 @@ def cloud_save(data):
             "X-Master-Key": API_KEY
         })
         with urllib.request.urlopen(req, timeout=10) as res:
+            print(f"Cloud save OK: {res.status}, reminders: {len(data.get('reminders',[]))}", flush=True)
             return res.status in (200, 201)
     except Exception as e:
         print(f"Cloud save failed: {e}", flush=True)
@@ -45,7 +53,7 @@ def cloud_save(data):
 
 def parse_reminder(text):
     text_low = text.lower().strip()
-    now = datetime.now()
+    now = now_sa()
     m = re.search(r'at\s+(\d{1,2}):(\d{2})\s+(?:to\s+)?(.+)', text_low)
     if m:
         hour, minute = int(m.group(1)), int(m.group(2))
@@ -63,7 +71,6 @@ def parse_reminder(text):
     return None, None
 
 def do_research(query):
-    # Wikipedia first - fast + free, no API key needed
     try:
         q = urllib.parse.quote(query.strip())
         url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{q}"
@@ -76,7 +83,6 @@ def do_research(query):
                 return f"{title}: {extract[:600]}"
     except Exception:
         pass
-    # Fallback - DuckDuckGo Instant Answer
     try:
         q = urllib.parse.quote(query.strip())
         url = f"https://api.duckduckgo.com/?q={q}&format=json&no_html=1&skip_disambig=1"
@@ -86,14 +92,10 @@ def do_research(query):
             abstract = d.get("AbstractText", "")
             if abstract:
                 return abstract[:700]
-            related = d.get("RelatedTopics", [])
-            if related and isinstance(related[0], dict) and related[0].get("Text"):
-                return related[0]["Text"][:700]
     except Exception as e:
         print(f"Research failed: {e}", flush=True)
     return None
 
-# --- MA BAKER PERSONALITY ---
 def ma_set_reply(time_str, task):
     return random.choice([
         f"Ag shame, darling! Okay, Ma heard you. I'll remind you at {time_str} to {task}. Don't go forgetting again, shame.",
@@ -101,13 +103,6 @@ def ma_set_reply(time_str, task):
         f"Oh lovely, another thing for Ma to remember for you! {time_str} to {task}. Consider it done, darling.",
         f"Ja ja, I heard you the first time! {time_str}, {task}. I'll be right here nagging you, don't worry.",
         f"Done, my darling! {time_str} to {task}. Ma Baker never forgets. Unlike SOME people..."
-    ])
-
-def ma_research_reply(topic, result):
-    return random.choice([
-        f"Right, darling, Ma went and looked it up for you — because obviously you couldn't be bothered! Here's what I found on {topic}:\n\n{result}",
-        f"Eish, you want ME to do the research now? Fine, my love, Ma Baker to the rescue:\n\n{result}",
-        f"Oh, so now I'm Google too? Lovely. Anyway, darling, here's what I found on {topic}:\n\n{result}"
     ])
 
 HTML = """
@@ -143,19 +138,11 @@ button.mic.listening{background:#ff3b30;border-color:#ff3b30;animation:pulse 1s 
 </div>
 <script>
 let chat=document.getElementById('chat');
-let speakOn=true;
-let recognition=null;
-let listening=false;
-let britishVoice=null;
-
+let speakOn=true; let recognition=null; let listening=false; let britishVoice=null;
 function pickBritishVoice(){
   let voices = window.speechSynthesis.getVoices();
   britishVoice = voices.find(v=>v.lang==='en-GB' && v.name.toLowerCase().includes('female'))
-    || voices.find(v=>v.lang==='en-GB' && v.name.toLowerCase().includes('samantha'))
-    || voices.find(v=>v.lang==='en-GB' && v.name.toLowerCase().includes('kate'))
-    || voices.find(v=>v.lang==='en-GB' && v.name.toLowerCase().includes('serena'))
-    || voices.find(v=>v.lang==='en-GB')
-    || voices.find(v=>v.lang.startsWith('en')) || null;
+    || voices.find(v=>v.lang==='en-GB') || voices.find(v=>v.lang.startsWith('en')) || null;
 }
 if('speechSynthesis' in window){ pickBritishVoice(); window.speechSynthesis.onvoiceschanged = pickBritishVoice; }
 function toggleSpeak(){
@@ -194,43 +181,36 @@ async function send(){
 document.getElementById('inp').addEventListener('keydown',e=>{if(e.key==='Enter') send()});
 function toggleMic(){
   let SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if(!SR){ setStatus('Voice not supported in this browser - use Chrome on Android / Safari on iPhone'); return; }
+  if(!SR){ setStatus('Voice not supported - use Chrome / Safari'); return; }
   if(listening){ recognition.stop(); return; }
   if(!recognition){
     recognition=new SR();
-    recognition.lang='en-GB';
-    recognition.interimResults=false; recognition.continuous=false;
+    recognition.lang='en-GB'; recognition.interimResults=false; recognition.continuous=false;
     recognition.onstart=()=>{ listening=true; document.getElementById('micBtn').classList.add('listening'); setStatus('🎤 Listening, darling... speak now'); };
     recognition.onend=()=>{ listening=false; document.getElementById('micBtn').classList.remove('listening'); setStatus(''); };
-    recognition.onerror=(e)=>{ listening=false; document.getElementById('micBtn').classList.remove('listening'); setStatus('Mic error: '+e.error+' - tap 🎤 again'); };
+    recognition.onerror=(e)=>{ listening=false; document.getElementById('micBtn').classList.remove('listening'); setStatus('Mic error: '+e.error); };
     recognition.onresult=(e)=>{ let txt=e.results[0][0].transcript; document.getElementById('inp').value=txt; setStatus('Heard: "'+txt+'" - sending...'); send(); };
   }
   try{ recognition.start(); }catch(err){ setStatus('Tap 🎤 again'); }
 }
-// --- NOTIFICATIONS + AUTO-CHECK ---
 async function enableNotifications(){
-  if(!('Notification' in window)){ setStatus('Notifications not supported on this browser'); return; }
+  if(!('Notification' in window)){ setStatus('Notifications not supported'); return; }
   let perm = await Notification.requestPermission();
-  if(perm==='granted'){ document.getElementById('notifyBtn').innerText='🔔 Notifications ON'; document.getElementById('notifyBtn').className='toggle on'; setStatus('Lovely, darling! Ma will pop up and nag you now.'); }
-  else { setStatus('You blocked notifications - tap the lock icon in your browser to allow them'); }
+  if(perm==='granted'){ document.getElementById('notifyBtn').innerText='🔔 Notifications ON'; document.getElementById('notifyBtn').className='toggle on'; }
 }
 if('Notification' in window && Notification.permission==='granted'){
   document.getElementById('notifyBtn').innerText='🔔 Notifications ON'; document.getElementById('notifyBtn').className='toggle on';
 }
-// Check for due reminders every 30 seconds
 setInterval(async ()=>{
   try{
     let r=await fetch('/check'); let j=await r.json();
     if(j.due && j.due.length>0){
       let msg='⏰ EISH! Darling! Time for: '+j.due.join(', ')+'. Ma told you!';
       add(msg,'bot');
-      if('Notification' in window && Notification.permission==='granted'){
-        new Notification('Ma Baker ⏰', {body: 'Time for: '+j.due.join(', ')});
-      }
+      if('Notification' in window && Notification.permission==='granted'){ new Notification('Ma Baker ⏰', {body: 'Time for: '+j.due.join(', ')}); }
     }
   }catch(e){}
 }, 30000);
-
 add('Oh hello, darling! Ma Baker is here. Eish, what are we forgetting today?','bot');
 </script></body></html>
 """
@@ -239,15 +219,38 @@ add('Oh hello, darling! Ma Baker is here. Eish, what are we forgetting today?','
 def home():
     return render_template_string(HTML)
 
+@app.route("/debug")
+def debug():
+    data = cloud_load()
+    return jsonify({
+        "bin_configured": bool(BIN_ID and API_KEY),
+        "bin_id_set": bool(BIN_ID),
+        "api_key_set": bool(API_KEY),
+        "server_time_sa": now_sa().isoformat(),
+        "reminders": data.get("reminders", []),
+        "count": len(data.get("reminders", []))
+    })
+
 @app.route("/check")
 def check():
     data = cloud_load()
     reminders = data.get("reminders", [])
-    now = datetime.now()
-    due = [r for r in reminders if datetime.fromisoformat(r["time"]) <= now]
+    now = now_sa()
+    due = []
+    remaining = []
+    for r in reminders:
+        try:
+            dt = datetime.fromisoformat(r["time"])
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=SA_TIME)
+            if dt <= now:
+                due.append(r)
+            else:
+                remaining.append(r)
+        except:
+            remaining.append(r)
     if due:
-        reminders = [r for r in reminders if datetime.fromisoformat(r["time"]) > now]
-        data["reminders"] = reminders
+        data["reminders"] = remaining
         cloud_save(data)
         return jsonify({"due": [d["task"] for d in due]})
     return jsonify({"due": []})
@@ -259,26 +262,28 @@ def chat():
     low = msg.lower()
     data = cloud_load()
     reminders = data.get("reminders", [])
-    now = datetime.now()
-    due = [r for r in reminders if datetime.fromisoformat(r["time"]) <= now]
-    if due:
-        reminders = [r for r in reminders if datetime.fromisoformat(r["time"]) > now]
-        data["reminders"] = reminders
-        cloud_save(data)
+    now = now_sa()
+    # Do NOT delete due here - only /check deletes after notifying
+    due = []
+    for r in reminders:
+        try:
+            dt = datetime.fromisoformat(r["time"])
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=SA_TIME)
+            if dt <= now:
+                due.append(r)
+        except:
+            pass
 
-    # --- RESEARCH ---
     research_match = re.match(r'^(?:ma baker[,]? )?(?:research|look up|search|find out|what is|who is|tell me about)\s+(.+)', low)
     if research_match and "remind" not in low:
         topic = research_match.group(1).strip()
-        # clean up "for me" etc
         topic = re.sub(r'\s+for me$', '', topic)
         result = do_research(topic)
         if result:
-            reply = ma_research_reply(topic, result)
+            reply = f"Right, darling, Ma went and looked it up for you! Here's what I found on {topic}:\n\n{result}"
         else:
-            reply = f"Eish, darling, I tried to look up {topic} but the internet is being difficult today, shame. Try again in a bit, my love."
-        if due:
-            reply = f"⏰ EISH! Darling! Time for: {', '.join([d['task'] for d in due])}. " + reply
+            reply = f"Eish, darling, I tried to look up {topic} but the internet is being difficult today, shame."
         return jsonify({"reply": reply})
 
     if "my reminders" in low or "show reminders" in low or "list reminders" in low:
@@ -286,23 +291,28 @@ def chat():
             return jsonify({"reply": "Ag shame, you've got nothing, darling. Absolutely nothing. Quite the organised life you're living, hey?"})
         lines = []
         for r in sorted(reminders, key=lambda x: x["time"]):
-            dt = datetime.fromisoformat(r["time"])
-            lines.append(f"• {dt.strftime('%H:%M')} - {r['task']}")
+            try:
+                dt = datetime.fromisoformat(r["time"])
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=SA_TIME)
+                lines.append(f"• {dt.strftime('%H:%M')} - {r['task']}")
+            except:
+                lines.append(f"• {r['task']}")
         reply = "Right, let me check my little notebook, darling...\n" + "\n".join(lines)
-        if due:
-            reply = f"⏰ EISH! Darling! Time for: {', '.join([d['task'] for d in due])}. " + reply
         return jsonify({"reply": reply})
     if "clear reminders" in low or "delete all reminders" in low:
         data["reminders"] = []
         cloud_save(data)
-        return jsonify({"reply": "Ag, fine! All cleared, darling. Fresh start. Don't go filling it up again now."})
+        return jsonify({"reply": "Ag, fine! All cleared, darling. Fresh start."})
     if "remind" in low or low.startswith("set reminder"):
         target, task = parse_reminder(msg)
         if not target or not task:
             return jsonify({"reply": "Eish, darling, speak properly to Ma! Try: 'remind me at 17:00 to call mom' or 'remind me in 10 minutes to test cloud'."})
         reminders.append({"time": target.isoformat(), "task": task})
         data["reminders"] = reminders
-        cloud_save(data)
+        saved = cloud_save(data)
+        if not saved:
+            return jsonify({"reply": f"Eish, darling, I tried to save it for {target.strftime('%H:%M')} to {task}, but my notebook (cloud) is NOT connected! Check JSONBIN in Render, my love."})
         return jsonify({"reply": ma_set_reply(target.strftime('%H:%M'), task)})
     if due:
         return jsonify({"reply": f"⏰ EISH! Darling! Time for: {', '.join([d['task'] for d in due])}. Ma told you!"})
