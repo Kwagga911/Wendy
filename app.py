@@ -14,42 +14,60 @@ SA_TIME = ZoneInfo("Africa/Johannesburg")
 BIN_ID = os.environ.get("JSONBIN_BIN_ID", "")
 API_KEY = os.environ.get("JSONBIN_API_KEY", "")
 BASE_URL = f"https://api.jsonbin.io/v3/b/{BIN_ID}" if BIN_ID else ""
+LOCAL_FILE = "/tmp/ma_baker_data.json"
 
 def now_sa():
     return datetime.now(SA_TIME)
 
-def cloud_load():
-    if not BIN_ID or not API_KEY:
-        print("WARNING: JSONBIN NOT CONFIGURED - reminders will NOT persist!", flush=True)
-        return {"reminders": [], "last_briefing_date": ""}
+def local_load():
     try:
-        req = urllib.request.Request(BASE_URL + "/latest", headers={"X-Master-Key": API_KEY})
-        with urllib.request.urlopen(req, timeout=10) as res:
-            data = json.loads(res.read().decode())
-            record = data.get("record", {})
-            if isinstance(record, dict) and "reminders" in record:
-                return record
-            return {"reminders": [], "last_briefing_date": ""}
+        if os.path.exists(LOCAL_FILE):
+            with open(LOCAL_FILE, "r") as f:
+                d = json.load(f)
+                if isinstance(d, dict) and "reminders" in d:
+                    return d
     except Exception as e:
-        print(f"Cloud load failed: {e}", flush=True)
-        return {"reminders": [], "last_briefing_date": ""}
+        print(f"Local load failed: {e}", flush=True)
+    return {"reminders": [], "last_briefing_date": ""}
+
+def local_save(data):
+    try:
+        with open(LOCAL_FILE, "w") as f:
+            json.dump(data, f)
+        return True
+    except Exception as e:
+        print(f"Local save failed: {e}", flush=True)
+        return False
+
+def cloud_load():
+    # Try cloud first, fall back to local file
+    if BIN_ID and API_KEY:
+        try:
+            req = urllib.request.Request(BASE_URL + "/latest", headers={"X-Master-Key": API_KEY})
+            with urllib.request.urlopen(req, timeout=10) as res:
+                data = json.loads(res.read().decode())
+                record = data.get("record", {})
+                if isinstance(record, dict) and "reminders" in record:
+                    return record
+        except Exception as e:
+            print(f"Cloud load failed, using local: {e}", flush=True)
+    return local_load()
 
 def cloud_save(data):
-    if not BIN_ID or not API_KEY:
-        print("WARNING: Cannot save - JSONBIN NOT CONFIGURED", flush=True)
-        return False
-    try:
-        payload = json.dumps(data).encode()
-        req = urllib.request.Request(BASE_URL, data=payload, method="PUT", headers={
-            "Content-Type": "application/json",
-            "X-Master-Key": API_KEY
-        })
-        with urllib.request.urlopen(req, timeout=10) as res:
-            print(f"Cloud save OK: {res.status}, reminders: {len(data.get('reminders',[]))}", flush=True)
-            return res.status in (200, 201)
-    except Exception as e:
-        print(f"Cloud save failed: {e}", flush=True)
-        return False
+    # ALWAYS save locally, AND try cloud if configured
+    local_ok = local_save(data)
+    if BIN_ID and API_KEY:
+        try:
+            payload = json.dumps(data).encode()
+            req = urllib.request.Request(BASE_URL, data=payload, method="PUT", headers={
+                "Content-Type": "application/json",
+                "X-Master-Key": API_KEY
+            })
+            with urllib.request.urlopen(req, timeout=10) as res:
+                return res.status in (200, 201)
+        except Exception as e:
+            print(f"Cloud save failed, local saved: {e}", flush=True)
+    return local_ok
 
 def parse_reminder(text):
     text_low = text.lower().strip()
@@ -224,8 +242,6 @@ def debug():
     data = cloud_load()
     return jsonify({
         "bin_configured": bool(BIN_ID and API_KEY),
-        "bin_id_set": bool(BIN_ID),
-        "api_key_set": bool(API_KEY),
         "server_time_sa": now_sa().isoformat(),
         "reminders": data.get("reminders", []),
         "count": len(data.get("reminders", []))
@@ -263,7 +279,6 @@ def chat():
     data = cloud_load()
     reminders = data.get("reminders", [])
     now = now_sa()
-    # Do NOT delete due here - only /check deletes after notifying
     due = []
     for r in reminders:
         try:
@@ -276,7 +291,7 @@ def chat():
             pass
 
     research_match = re.match(r'^(?:ma baker[,]? )?(?:research|look up|search|find out|what is|who is|tell me about)\s+(.+)', low)
-    if research_match and "remind" not in low:
+    if research_match and "remind" not in low and "reminder" not in low:
         topic = research_match.group(1).strip()
         topic = re.sub(r'\s+for me$', '', topic)
         result = do_research(topic)
@@ -286,7 +301,12 @@ def chat():
             reply = f"Eish, darling, I tried to look up {topic} but the internet is being difficult today, shame."
         return jsonify({"reply": reply})
 
-    if "my reminders" in low or "show reminders" in low or "list reminders" in low:
+    # FIXED: accepts "my reminder", "my reminders", "what is my reminder", "show reminder", etc.
+    if "reminder" in low:
+        if "clear" in low or "delete all" in low:
+            data["reminders"] = []
+            cloud_save(data)
+            return jsonify({"reply": "Ag, fine! All cleared, darling. Fresh start."})
         if not reminders:
             return jsonify({"reply": "Ag shame, you've got nothing, darling. Absolutely nothing. Quite the organised life you're living, hey?"})
         lines = []
@@ -300,10 +320,7 @@ def chat():
                 lines.append(f"• {r['task']}")
         reply = "Right, let me check my little notebook, darling...\n" + "\n".join(lines)
         return jsonify({"reply": reply})
-    if "clear reminders" in low or "delete all reminders" in low:
-        data["reminders"] = []
-        cloud_save(data)
-        return jsonify({"reply": "Ag, fine! All cleared, darling. Fresh start."})
+
     if "remind" in low or low.startswith("set reminder"):
         target, task = parse_reminder(msg)
         if not target or not task:
@@ -312,7 +329,7 @@ def chat():
         data["reminders"] = reminders
         saved = cloud_save(data)
         if not saved:
-            return jsonify({"reply": f"Eish, darling, I tried to save it for {target.strftime('%H:%M')} to {task}, but my notebook (cloud) is NOT connected! Check JSONBIN in Render, my love."})
+            return jsonify({"reply": f"Eish, darling, I couldn't save it! Something is wrong with my notebook."})
         return jsonify({"reply": ma_set_reply(target.strftime('%H:%M'), task)})
     if due:
         return jsonify({"reply": f"⏰ EISH! Darling! Time for: {', '.join([d['task'] for d in due])}. Ma told you!"})
